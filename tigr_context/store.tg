@@ -1,0 +1,883 @@
+# tigr_context.store - an in-memory, single-process ContextStore: versioned immutable
+# snapshots, content-addressed blobs, scoped bounded retrieval, placeholder compaction,
+# retention with pins, and tenant isolation.
+#
+# LOCAL REFERENCE IMPLEMENTATION (same status as F07's MemStore): nothing is persisted or
+# replicated, ids are unique per store only, lookups are linear. The types and error codes
+# are the ones a networked store would expose (CONTEXT_GET / CONTEXT_REPLY, wire.md 3-4).
+#
+# Rules:
+# - A snapshot is stored as its JSON bytes plus metadata. Every read decodes a fresh copy and
+#   re-checks `snapshot_digest`, so a caller can never change a stored snapshot. A change is
+#   a NEW snapshot (revision + 1) that copies the prior Refs (not the bytes they name).
+# - Only the head (highest revision) of a lineage (tenant, request_id) can be derived from.
+# - Every call names the caller's tenant. A snapshot of another tenant is refused with
+#   PERMISSION/context.scope (never filtered to "not found"); a Ref must carry the caller's
+#   scope; a caller lacking a Ref's required_permission gets PERMISSION/context.permission.
+# - Retrieval is bounded by Budget (bytes and estimated tokens) and by the store's
+#   max_reply_bytes; see `retrieve` for the TRUNCATE / REJECT policy.
+from tigr_context.hash import sha256_hex_bytes
+from tigr_wire.errors import WireError, no_error, wire_error
+from tigr_wire.json import JVal, JResult, JBytes, encode_bytes, decode_object, str_bytes, bytes_text
+from tigr_wire.envelope import is_valid_id
+from tigr_wire.digest import DigestResult
+from tigr_context.snapshot import Ref, Span, Label, SnapHead, ContextSnapshot, SnapResult, VERIFIED, MAX_LANGUAGE_BYTES, MAX_MEDIA_TYPE_BYTES, MAX_STR_BYTES, byte_len, snapshot_to_json, snapshot_from_json, snapshot_digest, verify_snapshot
+
+PERM_READ: str = "context.read"
+PERM_WRITE: str = "context.write"
+BUDGET_TRUNCATE: int = 1
+BUDGET_REJECT: int = 2
+DEFAULT_MAX_REPLY_BYTES: int = 262144
+MAX_LANGUAGES: int = 16
+MAX_EVIDENCE: int = 1024
+MAX_QUERY_REFS: int = 64
+
+
+def estimate_tokens(nbytes: int) -> int:
+    """Placeholder token estimate: ceil(bytes / 4). Deterministic and tokenizer-free; a
+    caller with a real tokenizer should still budget in bytes as the hard bound."""
+    if nbytes <= 0:
+        return 0
+    return (nbytes + 3) // 4
+
+
+def is_continuation(b: int) -> bool:
+    """True for a UTF-8 continuation byte (10xxxxxx)."""
+    return b >= 128 and b < 192
+
+
+def on_boundary(data: list[u8], pos: int) -> bool:
+    """True when byte offset `pos` of `data` is on a code-point boundary."""
+    if pos <= 0 or pos >= len(data):
+        return pos == 0 or pos == len(data)
+    return not is_continuation(int(data[pos]))
+
+
+def cut_back(data: list[u8], start: int, end: int) -> int:
+    """The largest e <= end, e >= start, that is a code-point boundary of `data`."""
+    e: int = end
+    while e > start and e < len(data) and is_continuation(int(data[e])):
+        e -= 1
+    return e
+
+
+class Caller:
+    """Who asks: the authenticated tenant (from the session, never from message text) and the
+    permissions granted to that session."""
+    tenant: str
+    perms: list[str]
+
+    def __init__(self, tenant: str) -> None:
+        self.tenant = tenant
+        self.perms = []
+
+    def grant(self, perm: str) -> None:
+        self.perms.append(perm)
+
+    def has(self, perm: str) -> bool:
+        for p in self.perms:
+            if p == perm:
+                return True
+        return False
+
+
+class Budget:
+    """Retrieval bound. Both limits must be > 0. `policy` is BUDGET_TRUNCATE or BUDGET_REJECT."""
+    max_bytes: int
+    max_tokens: int
+    policy: int
+
+    def __init__(self, max_bytes: int, max_tokens: int, policy: int) -> None:
+        self.max_bytes = max_bytes
+        self.max_tokens = max_tokens
+        self.policy = policy
+
+
+class Excerpt:
+    """Bytes [offset, offset+length) of the payload named by ref_id (total_len bytes), cut on
+    code-point boundaries. `text` is untrusted data."""
+    ref_id: str
+    digest: str
+    offset: int
+    length: int
+    total_len: int
+    text: str
+    truncated: bool
+
+    def __init__(self) -> None:
+        self.ref_id = ""
+        self.digest = ""
+        self.offset = 0
+        self.length = 0
+        self.total_len = 0
+        self.text = ""
+        self.truncated = False
+
+
+class ContextReply:
+    """CONTEXT_REPLY content: excerpts of one snapshot plus `truncated` (wire.md 3).
+    `bytes_needed` is what the full selection would have cost."""
+    err: WireError
+    snapshot_id: str
+    revision: int
+    excerpts: list[Excerpt]
+    truncated: bool
+    bytes_used: int
+    tokens_used: int
+    bytes_needed: int
+
+    def __init__(self) -> None:
+        self.err = no_error()
+        self.snapshot_id = ""
+        self.revision = 0
+        self.excerpts = []
+        self.truncated = False
+        self.bytes_used = 0
+        self.tokens_used = 0
+        self.bytes_needed = 0
+
+
+class ContextQuery:
+    """CONTEXT_GET content: which snapshot (and the revision the caller expects, -1 = any),
+    which Refs of it (empty = default order, see `retrieve`), and the budget."""
+    snapshot_id: str
+    revision: int
+    ref_ids: list[str]
+    budget: Budget
+
+    def __init__(self, snapshot_id: str, revision: int, budget: Budget) -> None:
+        self.snapshot_id = snapshot_id
+        self.revision = revision
+        self.ref_ids = []
+        self.budget = budget
+
+
+class RetentionPolicy:
+    """A non-head, unpinned snapshot is deleted when older than max_age_ms, or when it is not
+    among the newest keep_revisions revisions of its lineage."""
+    max_age_ms: int
+    keep_revisions: int
+
+    def __init__(self, max_age_ms: int, keep_revisions: int) -> None:
+        self.max_age_ms = max_age_ms
+        self.keep_revisions = keep_revisions
+
+
+class SweepReport:
+    deleted_snapshots: list[str]
+    kept_pinned: int
+    deleted_blobs: int
+
+    def __init__(self) -> None:
+        self.deleted_snapshots = []
+        self.kept_pinned = 0
+        self.deleted_blobs = 0
+
+
+class SnapMeta:
+    """Store-side metadata (not on the wire). parent_id is "" for revision 1."""
+    snapshot_id: str
+    tenant: str
+    request_id: str
+    parent_id: str
+    revision: int
+    created_ms: int
+    pins: int
+
+    def __init__(self) -> None:
+        self.snapshot_id = ""
+        self.tenant = ""
+        self.request_id = ""
+        self.parent_id = ""
+        self.revision = 0
+        self.created_ms = 0
+        self.pins = 0
+
+
+class StoredSnap:
+    """One immutable snapshot: metadata, its JSON bytes, and the blob keys it references."""
+    meta: SnapMeta
+    data: list[u8]
+    blob_keys: list[str]
+
+    def __init__(self) -> None:
+        self.meta = SnapMeta()
+        self.data = []
+        self.blob_keys = []
+
+
+class Blob:
+    """Content-addressed payload, one per (digest, scope): no sharing across tenants."""
+    key: str
+    digest: str
+    scope: str
+    data: list[u8]
+
+    def __init__(self) -> None:
+        self.key = ""
+        self.digest = ""
+        self.scope = ""
+        self.data = []
+
+
+class LookResult:
+    """Internal: index of a stored snapshot, or the error."""
+    at: int
+    err: WireError
+
+    def __init__(self) -> None:
+        self.at = -1
+        self.err = no_error()
+
+
+def _bytes_digest(data: list[u8]) -> str:
+    return sha256_hex_bytes(data)
+
+
+def _copy_ref(r: Ref) -> Ref:
+    c: Ref = Ref()
+    c.ref_id = r.ref_id
+    c.digest = r.digest
+    c.byte_len = r.byte_len
+    c.media_type = r.media_type
+    c.origin_id = r.origin_id
+    c.scope = r.scope
+    c.revision = r.revision
+    c.required_permission = r.required_permission
+    c.expires_utc = r.expires_utc
+    c.verification = r.verification
+    return c
+
+
+def snapshot_ref_bytes(s: ContextSnapshot) -> int:
+    """Payload bytes a snapshot references (original + evidence + summaries)."""
+    n: int = s.original_ref.byte_len
+    for r in s.evidence_refs:
+        n += r.byte_len
+    for r2 in s.summary_refs:
+        n += r2.byte_len
+    return n
+
+
+class ContextStore:
+    """In-memory context service for one process. See the module header for the rules."""
+    origin_id: str
+    max_reply_bytes: int
+    snaps: list[StoredSnap]
+    blobs: list[Blob]
+    next_id: int
+
+    def __init__(self, origin_id: str, max_reply_bytes: int) -> None:
+        self.origin_id = origin_id
+        self.max_reply_bytes = max_reply_bytes
+        if self.max_reply_bytes <= 0:
+            self.max_reply_bytes = DEFAULT_MAX_REPLY_BYTES
+        self.snaps = []
+        self.blobs = []
+        self.next_id = 1
+
+    # ------------------------------------------------------------ internals ---
+
+    def _new_id(self, prefix: str) -> str:
+        n: int = self.next_id
+        self.next_id += 1
+        return prefix + str(n)
+
+    def _blob_at(self, key: str) -> int:
+        i: int = 0
+        while i < len(self.blobs):
+            if self.blobs[i].key == key:
+                return i
+            i += 1
+        return -1
+
+    def _put_blob(self, scope: str, data: list[u8], media_type: str, revision: int) -> Ref:
+        """Store `data` under `scope` (deduplicated within the scope) and return a new Ref."""
+        dg: str = _bytes_digest(data)
+        key: str = dg + "@" + scope
+        if self._blob_at(key) < 0:
+            b: Blob = Blob()
+            b.key = key
+            b.digest = dg
+            b.scope = scope
+            for x in data:
+                b.data.append(x)
+            self.blobs.append(b)
+        r: Ref = Ref()
+        r.ref_id = self._new_id("ref-")
+        r.digest = dg
+        r.byte_len = len(data)
+        r.media_type = media_type
+        r.origin_id = self.origin_id
+        r.scope = scope
+        r.revision = revision
+        r.required_permission = PERM_READ
+        r.verification = VERIFIED
+        return r
+
+    def _find(self, snapshot_id: str) -> int:
+        i: int = 0
+        while i < len(self.snaps):
+            if self.snaps[i].meta.snapshot_id == snapshot_id:
+                return i
+            i += 1
+        return -1
+
+    def _look(self, caller: Caller, snapshot_id: str) -> LookResult:
+        """Find a snapshot the caller's tenant owns. Another tenant's -> PERMISSION/context.scope."""
+        r: LookResult = LookResult()
+        if not is_valid_id(caller.tenant):
+            r.err = wire_error("PERMISSION", "context.no_tenant")
+            return r
+        at: int = self._find(snapshot_id)
+        if at < 0:
+            r.err = wire_error("INVALID_INPUT", "context.unknown_snapshot")
+            return r
+        if self.snaps[at].meta.tenant != caller.tenant:
+            r.err = wire_error("PERMISSION", "context.scope")
+            return r
+        r.at = at
+        return r
+
+    def _decode(self, at: int) -> SnapResult:
+        """A fresh, digest-verified copy of stored snapshot `at`."""
+        rec: StoredSnap = self.snaps[at]
+        jr: JResult = decode_object(rec.data)
+        if not jr.err.ok():
+            res: SnapResult = SnapResult()
+            res.err = jr.err
+            return res
+        sr: SnapResult = snapshot_from_json(jr.val)
+        if sr.err.ok():
+            sr.err = verify_snapshot(sr.snap)
+        return sr
+
+    def _head_rev(self, tenant: str, request_id: str) -> int:
+        best: int = 0
+        for rec in self.snaps:
+            m: SnapMeta = rec.meta
+            if m.tenant == tenant and m.request_id == request_id and m.revision > best:
+                best = m.revision
+        return best
+
+    def _seal(self, s: ContextSnapshot, parent_id: str, now_ms: int) -> SnapResult:
+        """Assign the digest, encode, and append as a new immutable record."""
+        res: SnapResult = SnapResult()
+        d: DigestResult = snapshot_digest(s)
+        if not d.err.ok():
+            res.err = d.err
+            return res
+        s.head.snapshot_digest = d.hex
+        o: JVal = snapshot_to_json(s, True, True)
+        jb: JBytes = encode_bytes(o)
+        if not jb.err.ok():
+            res.err = jb.err
+            return res
+        rec: StoredSnap = StoredSnap()
+        rec.meta.snapshot_id = s.head.snapshot_id
+        rec.meta.tenant = s.head.tenant_scope
+        rec.meta.request_id = s.head.request_id
+        rec.meta.parent_id = parent_id
+        rec.meta.revision = s.head.revision
+        rec.meta.created_ms = now_ms
+        rec.data = jb.data
+        k0: str = s.original_ref.digest + "@" + s.original_ref.scope
+        rec.blob_keys.append(k0)
+        for r in s.evidence_refs:
+            k1: str = r.digest + "@" + r.scope
+            rec.blob_keys.append(k1)
+        for r2 in s.summary_refs:
+            k2: str = r2.digest + "@" + r2.scope
+            rec.blob_keys.append(k2)
+        self.snaps.append(rec)
+        return self._decode(len(self.snaps) - 1)
+
+    def _derive_base(self, caller: Caller, snapshot_id: str) -> SnapResult:
+        """Decoded head snapshot to derive from: needs PERM_WRITE and the lineage head."""
+        res: SnapResult = SnapResult()
+        lk: LookResult = self._look(caller, snapshot_id)
+        if not lk.err.ok():
+            res.err = lk.err
+            return res
+        if not caller.has(PERM_WRITE):
+            res.err = wire_error("PERMISSION", "context.permission")
+            return res
+        m: SnapMeta = self.snaps[lk.at].meta
+        if self._head_rev(m.tenant, m.request_id) != m.revision:
+            res.err = wire_error("INVALID_INPUT", "context.stale_revision")
+            return res
+        return self._decode(lk.at)
+
+    def _next_from(self, base: ContextSnapshot) -> ContextSnapshot:
+        """A new snapshot (revision + 1, new id) carrying copies of every field of `base`."""
+        n: ContextSnapshot = ContextSnapshot()
+        h: SnapHead = n.head
+        h.request_id = base.head.request_id
+        h.tenant_scope = base.head.tenant_scope
+        h.snapshot_id = self._new_id("snap-")
+        h.revision = base.head.revision + 1
+        h.mixed_language = base.head.mixed_language
+        h.policy_tag = base.head.policy_tag
+        n.original_ref = _copy_ref(base.original_ref)
+        for lang in base.languages:
+            n.languages.append(lang)
+        for sp in base.spans:
+            c: Span = Span(sp.start, sp.end, sp.source_version)
+            for lb in sp.labels:
+                l2: Label = Label(lb.label, lb.score)
+                c.labels.append(l2)
+            n.spans.append(c)
+        for r in base.evidence_refs:
+            e: Ref = _copy_ref(r)
+            n.evidence_refs.append(e)
+        for dep in base.dependency_result_ids:
+            n.dependency_result_ids.append(dep)
+        for r2 in base.summary_refs:
+            m: Ref = _copy_ref(r2)
+            n.summary_refs.append(m)
+        return n
+
+    # ---------------------------------------------------------------- write ---
+
+    def create(self, caller: Caller, request_id: str, original: str, media_type: str, languages: list[str], spans: list[Span], policy_tag: str, now_ms: int) -> SnapResult:
+        """Revision 1 of a new lineage (caller.tenant, request_id). `spans` are byte offsets
+        into `original` and must lie on code-point boundaries (INVALID_INPUT/span.not_codepoint)."""
+        res: SnapResult = SnapResult()
+        if not is_valid_id(caller.tenant):
+            res.err = wire_error("PERMISSION", "context.no_tenant")
+            return res
+        if not caller.has(PERM_WRITE):
+            res.err = wire_error("PERMISSION", "context.permission")
+            return res
+        if not is_valid_id(request_id):
+            res.err = wire_error("MALFORMED", "id.syntax")
+            return res
+        if self._head_rev(caller.tenant, request_id) > 0:
+            res.err = wire_error("INVALID_INPUT", "context.exists")
+            return res
+        if byte_len(media_type) > MAX_MEDIA_TYPE_BYTES or byte_len(policy_tag) > MAX_STR_BYTES:
+            res.err = wire_error("MALFORMED", "str.too_long")
+            return res
+        if len(languages) > MAX_LANGUAGES:
+            res.err = wire_error("MALFORMED", "list.too_long")
+            return res
+        for lang in languages:
+            if byte_len(lang) > MAX_LANGUAGE_BYTES or byte_len(lang) == 0:
+                res.err = wire_error("MALFORMED", "str.too_long")
+                return res
+        data: list[u8] = str_bytes(original)
+        for sp in spans:
+            if sp.start < 0 or sp.end < sp.start or sp.end > len(data):
+                res.err = wire_error("INVALID_INPUT", "span.range")
+                return res
+            if not on_boundary(data, sp.start) or not on_boundary(data, sp.end):
+                res.err = wire_error("INVALID_INPUT", "span.not_codepoint")
+                return res
+            for lb in sp.labels:
+                if lb.score < 0.0 or lb.score > 1.0:
+                    res.err = wire_error("INVALID_INPUT", "span.score")
+                    return res
+        s: ContextSnapshot = ContextSnapshot()
+        h: SnapHead = s.head
+        h.request_id = request_id
+        h.tenant_scope = caller.tenant
+        h.snapshot_id = self._new_id("snap-")
+        h.revision = 1
+        h.mixed_language = len(languages) > 1
+        h.policy_tag = policy_tag
+        s.original_ref = self._put_blob(caller.tenant, data, media_type, 1)
+        for lang2 in languages:
+            s.languages.append(lang2)
+        for sp2 in spans:
+            c: Span = Span(sp2.start, sp2.end, sp2.source_version)
+            for lb2 in sp2.labels:
+                l2: Label = Label(lb2.label, lb2.score)
+                c.labels.append(l2)
+            s.spans.append(c)
+        return self._seal(s, "", now_ms)
+
+    def append_evidence(self, caller: Caller, snapshot_id: str, text: str, media_type: str, now_ms: int) -> SnapResult:
+        """New revision = head + one evidence Ref (e.g. a session turn or retrieved document).
+        Prior Refs are copied; no payload bytes are copied."""
+        base: SnapResult = self._derive_base(caller, snapshot_id)
+        if not base.err.ok():
+            return base
+        if len(base.snap.evidence_refs) >= MAX_EVIDENCE:
+            res: SnapResult = SnapResult()
+            res.err = wire_error("OVERFLOW", "context.evidence_count")
+            return res
+        if byte_len(media_type) > MAX_MEDIA_TYPE_BYTES:
+            res2: SnapResult = SnapResult()
+            res2.err = wire_error("MALFORMED", "str.too_long")
+            return res2
+        n: ContextSnapshot = self._next_from(base.snap)
+        data: list[u8] = str_bytes(text)
+        r: Ref = self._put_blob(caller.tenant, data, media_type, n.head.revision)
+        n.evidence_refs.append(r)
+        return self._seal(n, snapshot_id, now_ms)
+
+    def add_dependency(self, caller: Caller, snapshot_id: str, result_id: str, now_ms: int) -> SnapResult:
+        """New revision = head + one dependency_result_id."""
+        base: SnapResult = self._derive_base(caller, snapshot_id)
+        if not base.err.ok():
+            return base
+        if not is_valid_id(result_id):
+            res: SnapResult = SnapResult()
+            res.err = wire_error("MALFORMED", "id.syntax")
+            return res
+        n: ContextSnapshot = self._next_from(base.snap)
+        n.dependency_result_ids.append(result_id)
+        return self._seal(n, snapshot_id, now_ms)
+
+    def compact(self, caller: Caller, snapshot_id: str, keep_last: int, per_ref_bytes: int, now_ms: int) -> SnapResult:
+        """PLACEHOLDER compaction (no model summarization yet). New revision = head with all but
+        the newest `keep_last` evidence Refs folded into ONE new summary Ref whose payload is,
+        deterministically:
+            "[compacted r<base revision>: <k> refs]\\n" then, per folded ref in order,
+            "<ref_id>: <first per_ref_bytes bytes, cut back to a code point>\\n"
+        The base snapshot is not changed; it stays readable until retention deletes it."""
+        base: SnapResult = self._derive_base(caller, snapshot_id)
+        if not base.err.ok():
+            return base
+        res: SnapResult = SnapResult()
+        if keep_last < 0 or per_ref_bytes < 0:
+            res.err = wire_error("INVALID_INPUT", "context.compact_args")
+            return res
+        ev: list[Ref] = base.snap.evidence_refs
+        fold: int = len(ev) - keep_last
+        if fold <= 0:
+            res.err = wire_error("INVALID_INPUT", "context.nothing_to_compact")
+            return res
+        parts: list[str] = []
+        parts.append("[compacted r" + str(base.snap.head.revision) + ": " + str(fold) + " refs]\n")
+        i: int = 0
+        while i < fold:
+            r: Ref = ev[i]
+            bi: int = self._blob_at(r.digest + "@" + r.scope)
+            if bi < 0:
+                res.err = wire_error("DIGEST_FAILED", "unknown_artifact")
+                return res
+            src: list[u8] = self.blobs[bi].data
+            e: int = per_ref_bytes
+            if e > len(src):
+                e = len(src)
+            e = cut_back(src, 0, e)
+            head_bytes: list[u8] = src[0:e]
+            parts.append(r.ref_id + ": " + bytes_text(head_bytes) + "\n")
+            i += 1
+        summary: str = "".join(parts)
+        n: ContextSnapshot = self._next_from(base.snap)
+        kept: list[Ref] = []
+        j: int = fold
+        while j < len(n.evidence_refs):
+            kept.append(n.evidence_refs[j])
+            j += 1
+        n.evidence_refs = kept
+        sdata: list[u8] = str_bytes(summary)
+        sref: Ref = self._put_blob(caller.tenant, sdata, "text/plain; charset=utf-8", n.head.revision)
+        n.summary_refs.append(sref)
+        return self._seal(n, snapshot_id, now_ms)
+
+    # ----------------------------------------------------------------- read ---
+
+    def get(self, caller: Caller, snapshot_id: str) -> SnapResult:
+        """A fresh, digest-verified copy of a snapshot (metadata and Refs only, no payloads)."""
+        lk: LookResult = self._look(caller, snapshot_id)
+        if not lk.err.ok():
+            res: SnapResult = SnapResult()
+            res.err = lk.err
+            return res
+        if not caller.has(PERM_READ):
+            res2: SnapResult = SnapResult()
+            res2.err = wire_error("PERMISSION", "context.permission")
+            return res2
+        return self._decode(lk.at)
+
+    def head(self, caller: Caller, request_id: str) -> SnapResult:
+        """The newest revision of the caller's own lineage for request_id. Lineages are keyed by
+        tenant, so another tenant's lineage with the same request_id is not reachable here."""
+        res: SnapResult = SnapResult()
+        rev: int = self._head_rev(caller.tenant, request_id)
+        if rev == 0:
+            res.err = wire_error("INVALID_INPUT", "context.unknown_snapshot")
+            return res
+        for rec in self.snaps:
+            m: SnapMeta = rec.meta
+            if m.tenant == caller.tenant and m.request_id == request_id and m.revision == rev:
+                return self.get(caller, m.snapshot_id)
+        res.err = wire_error("INTERNAL", "context.head")
+        return res
+
+    def _select(self, caller: Caller, s: ContextSnapshot, ref_ids: list[str], out: list[Ref]) -> WireError:
+        """Resolve requested Ref ids within `s`, or the default order when empty: original_ref,
+        then evidence newest first, then summaries newest first."""
+        if len(ref_ids) > MAX_QUERY_REFS:
+            return wire_error("MALFORMED", "list.too_long")
+        if len(ref_ids) == 0:
+            out.append(s.original_ref)
+            i: int = len(s.evidence_refs) - 1
+            while i >= 0:
+                out.append(s.evidence_refs[i])
+                i -= 1
+            j: int = len(s.summary_refs) - 1
+            while j >= 0:
+                out.append(s.summary_refs[j])
+                j -= 1
+        else:
+            for want in ref_ids:
+                found: bool = False
+                if s.original_ref.ref_id == want:
+                    out.append(s.original_ref)
+                    found = True
+                for r in s.evidence_refs:
+                    if not found and r.ref_id == want:
+                        out.append(r)
+                        found = True
+                for r2 in s.summary_refs:
+                    if not found and r2.ref_id == want:
+                        out.append(r2)
+                        found = True
+                if not found:
+                    return wire_error("PERMISSION", "context.ref_scope")
+        for r3 in out:
+            if r3.scope != caller.tenant:
+                return wire_error("PERMISSION", "context.scope")
+            if not caller.has(r3.required_permission):
+                return wire_error("PERMISSION", "context.permission")
+        return no_error()
+
+    def _blob_checked(self, r: Ref) -> int:
+        """Blob index for `r` after re-checking digest and length; -1 if missing or corrupt."""
+        bi: int = self._blob_at(r.digest + "@" + r.scope)
+        if bi < 0:
+            return -1
+        data: list[u8] = self.blobs[bi].data
+        if len(data) != r.byte_len:
+            return -1
+        if _bytes_digest(data) != r.digest:
+            return -1
+        return bi
+
+    def _caps(self, b: Budget, rep: ContextReply) -> int:
+        """Effective byte cap of a budget, or -1 with rep.err set."""
+        if b.max_bytes <= 0 or b.max_tokens <= 0:
+            rep.err = wire_error("INVALID_INPUT", "context.budget_invalid")
+            return -1
+        if b.policy != BUDGET_TRUNCATE and b.policy != BUDGET_REJECT:
+            rep.err = wire_error("INVALID_INPUT", "context.budget_policy")
+            return -1
+        cap: int = b.max_bytes
+        if cap > self.max_reply_bytes:
+            cap = self.max_reply_bytes
+        return cap
+
+    def retrieve(self, caller: Caller, q: ContextQuery) -> ContextReply:
+        """Bounded excerpts of one snapshot. Never returns more than
+        min(budget.max_bytes, max_reply_bytes) bytes nor more than budget.max_tokens estimated
+        tokens (estimate_tokens per excerpt). Policy when the selection does not fit:
+          BUDGET_REJECT   -> OVERFLOW/context.budget, no excerpts, bytes_needed set.
+          BUDGET_TRUNCATE -> whole excerpts in selection order while they fit; the first one
+                             that does not fit is cut (prefix, back to a code-point boundary)
+                             and marked truncated; the rest are dropped; reply.truncated=True.
+        `q.revision` >= 0 must equal the snapshot revision (INVALID_INPUT/context.stale_revision)."""
+        rep: ContextReply = ContextReply()
+        lk: LookResult = self._look(caller, q.snapshot_id)
+        if not lk.err.ok():
+            rep.err = lk.err
+            return rep
+        cap: int = self._caps(q.budget, rep)
+        if cap < 0:
+            return rep
+        tok_cap: int = q.budget.max_tokens
+        sr: SnapResult = self._decode(lk.at)
+        if not sr.err.ok():
+            rep.err = sr.err
+            return rep
+        s: ContextSnapshot = sr.snap
+        if q.revision >= 0 and q.revision != s.head.revision:
+            rep.err = wire_error("INVALID_INPUT", "context.stale_revision")
+            return rep
+        rep.snapshot_id = s.head.snapshot_id
+        rep.revision = s.head.revision
+        sel: list[Ref] = []
+        se: WireError = self._select(caller, s, q.ref_ids, sel)
+        if not se.ok():
+            rep.err = se
+            return rep
+        need_b: int = 0
+        need_t: int = 0
+        for r in sel:
+            need_b += r.byte_len
+            need_t += estimate_tokens(r.byte_len)
+        rep.bytes_needed = need_b
+        if q.budget.policy == BUDGET_REJECT and (need_b > cap or need_t > tok_cap):
+            rep.err = wire_error("OVERFLOW", "context.budget")
+            return rep
+        for r2 in sel:
+            room: int = cap - rep.bytes_used
+            troom: int = (tok_cap - rep.tokens_used) * 4
+            if troom < room:
+                room = troom
+            if room <= 0:
+                rep.truncated = True
+                return rep
+            bi: int = self._blob_checked(r2)
+            if bi < 0:
+                rep.excerpts = []
+                rep.err = wire_error("DIGEST_FAILED", "unknown_artifact")
+                return rep
+            src: list[u8] = self.blobs[bi].data
+            ex: Excerpt = Excerpt()
+            ex.ref_id = r2.ref_id
+            ex.digest = r2.digest
+            ex.total_len = len(src)
+            e: int = len(src)
+            if e > room:
+                e = cut_back(src, 0, room)
+                ex.truncated = True
+            part: list[u8] = src[0:e]
+            ex.length = e
+            ex.text = bytes_text(part)
+            rep.bytes_used += e
+            rep.tokens_used += estimate_tokens(e)
+            rep.excerpts.append(ex)
+            if ex.truncated:
+                rep.truncated = True
+                return rep
+        return rep
+
+    def read_ref(self, caller: Caller, snapshot_id: str, ref_id: str, offset: int, b: Budget) -> ContextReply:
+        """One bounded slice [offset, ...) of one Ref's payload, for paging through a large Ref
+        without fetching it whole. `offset` must be a code-point boundary. The slice is cut to
+        the budget like BUDGET_TRUNCATE; with BUDGET_REJECT a remainder larger than the budget
+        is OVERFLOW/context.budget."""
+        rep: ContextReply = ContextReply()
+        lk: LookResult = self._look(caller, snapshot_id)
+        if not lk.err.ok():
+            rep.err = lk.err
+            return rep
+        cap: int = self._caps(b, rep)
+        if cap < 0:
+            return rep
+        tcap: int = b.max_tokens * 4
+        if tcap < cap:
+            cap = tcap
+        sr: SnapResult = self._decode(lk.at)
+        if not sr.err.ok():
+            rep.err = sr.err
+            return rep
+        rep.snapshot_id = sr.snap.head.snapshot_id
+        rep.revision = sr.snap.head.revision
+        ids: list[str] = []
+        ids.append(ref_id)
+        sel: list[Ref] = []
+        se: WireError = self._select(caller, sr.snap, ids, sel)
+        if not se.ok():
+            rep.err = se
+            return rep
+        r: Ref = sel[0]
+        bi: int = self._blob_checked(r)
+        if bi < 0:
+            rep.err = wire_error("DIGEST_FAILED", "unknown_artifact")
+            return rep
+        src: list[u8] = self.blobs[bi].data
+        if offset < 0 or offset > len(src):
+            rep.err = wire_error("INVALID_INPUT", "span.range")
+            return rep
+        if not on_boundary(src, offset):
+            rep.err = wire_error("INVALID_INPUT", "span.not_codepoint")
+            return rep
+        rest: int = len(src) - offset
+        rep.bytes_needed = rest
+        if b.policy == BUDGET_REJECT and rest > cap:
+            rep.err = wire_error("OVERFLOW", "context.budget")
+            return rep
+        ex: Excerpt = Excerpt()
+        ex.ref_id = r.ref_id
+        ex.digest = r.digest
+        ex.offset = offset
+        ex.total_len = len(src)
+        e: int = len(src)
+        if rest > cap:
+            e = cut_back(src, offset, offset + cap)
+            ex.truncated = True
+            rep.truncated = True
+        part: list[u8] = src[offset:e]
+        ex.length = e - offset
+        ex.text = bytes_text(part)
+        rep.bytes_used = ex.length
+        rep.tokens_used = estimate_tokens(ex.length)
+        rep.excerpts.append(ex)
+        return rep
+
+    # ------------------------------------------------------------ retention ---
+
+    def pin(self, caller: Caller, snapshot_id: str) -> WireError:
+        """Hold a snapshot against retention (e.g. while a task lease uses it). Counted."""
+        lk: LookResult = self._look(caller, snapshot_id)
+        if not lk.err.ok():
+            return lk.err
+        self.snaps[lk.at].meta.pins += 1
+        return no_error()
+
+    def unpin(self, caller: Caller, snapshot_id: str) -> WireError:
+        lk: LookResult = self._look(caller, snapshot_id)
+        if not lk.err.ok():
+            return lk.err
+        if self.snaps[lk.at].meta.pins <= 0:
+            return wire_error("INVALID_INPUT", "context.not_pinned")
+        self.snaps[lk.at].meta.pins -= 1
+        return no_error()
+
+    def sweep(self, now_ms: int, policy: RetentionPolicy) -> SweepReport:
+        """Delete every snapshot that is eligible under `policy` and is neither pinned nor the
+        head of its lineage, then drop blobs no remaining snapshot references.
+        Operator-side: not tenant-scoped."""
+        rep: SweepReport = SweepReport()
+        keep_n: int = policy.keep_revisions
+        if keep_n < 1:
+            keep_n = 1
+        kept: list[StoredSnap] = []
+        for rec in self.snaps:
+            m: SnapMeta = rec.meta
+            head_rev: int = self._head_rev(m.tenant, m.request_id)
+            rank: int = head_rev - m.revision
+            old: bool = policy.max_age_ms >= 0 and now_ms - m.created_ms > policy.max_age_ms
+            eligible: bool = m.revision != head_rev and (old or rank >= keep_n)
+            if eligible and m.pins > 0:
+                rep.kept_pinned += 1
+                eligible = False
+            if eligible:
+                rep.deleted_snapshots.append(m.snapshot_id)
+            else:
+                kept.append(rec)
+        self.snaps = kept
+        live: list[Blob] = []
+        for b in self.blobs:
+            used: bool = False
+            for rec2 in self.snaps:
+                for k in rec2.blob_keys:
+                    if k == b.key:
+                        used = True
+            if used:
+                live.append(b)
+            else:
+                rep.deleted_blobs += 1
+        self.blobs = live
+        return rep
+
+    def snapshot_count(self) -> int:
+        return len(self.snaps)
+
+    def blob_count(self) -> int:
+        return len(self.blobs)
+
+    def blob_bytes(self) -> int:
+        n: int = 0
+        for b in self.blobs:
+            n += len(b.data)
+        return n
+
+    def is_pinned(self, snapshot_id: str) -> bool:
+        at: int = self._find(snapshot_id)
+        return at >= 0 and self.snaps[at].meta.pins > 0

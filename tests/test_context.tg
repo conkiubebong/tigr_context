@@ -1,0 +1,458 @@
+# tigr_context acceptance tests (R02). Run from the repo root:
+#   daomai run --path . --path tests --path E:\github\tigr_wire --path E:\github\tigr_sha256 tests/test_context.tg
+import sys
+from tigr_wire.errors import WireError
+from tigr_wire.json import JVal, JResult, JBytes, encode_bytes, decode_object, str_bytes, utf8_valid, jv_str, jv_set
+from tigr_wire.digest import DigestResult, canonical_digest
+from sha2 import sha256_hex
+from tigr_context.hash import sha256_hex_bytes
+from tigr_context.snapshot import Ref, Label, Span, ContextSnapshot, SnapResult, SNAPSHOT_SCHEMA, VERIFIED, snapshot_to_json, snapshot_from_json, snapshot_digest, verify_snapshot
+from tigr_context.store import PERM_READ, PERM_WRITE, BUDGET_TRUNCATE, BUDGET_REJECT, Caller, Budget, Excerpt, ContextReply, ContextQuery, RetentionPolicy, SweepReport, ContextStore, snapshot_ref_bytes, estimate_tokens
+from ctxkit import Kit
+
+VI: str = "Xin chào Việt Nam"
+
+
+def rw(tenant: str) -> Caller:
+    c: Caller = Caller(tenant)
+    c.grant(PERM_READ)
+    c.grant(PERM_WRITE)
+    return c
+
+
+def mk(st: ContextStore, c: Caller, req: str, text: str, now: int) -> SnapResult:
+    langs: list[str] = []
+    langs.append("vi")
+    spans: list[Span] = []
+    return st.create(c, req, text, "text/plain; charset=utf-8", langs, spans, "default", now)
+
+
+def ok_text(b: bool) -> str:
+    if b:
+        return "ok"
+    return "bad"
+
+
+def utf8_ok(s: str) -> bool:
+    b: list[u8] = str_bytes(s)
+    return utf8_valid(b, 0, len(b))
+
+
+# 1 ---------------------------------------------------------------- versioning ---
+def test_versioning(k: Kit) -> None:
+    st: ContextStore = ContextStore("ctx-origin-1", 0)
+    a: Caller = rw("tenant-a")
+    langs: list[str] = []
+    langs.append("vi")
+    langs.append("en")
+    spans: list[Span] = []
+    sp: Span = Span(0, 3, "seg-1")
+    lb: Label = Label("greeting", 0.9)
+    sp.labels.append(lb)
+    spans.append(sp)
+    bad_spans: list[Span] = []
+    bsp: Span = Span(7, 9, "seg-1")
+    bad_spans.append(bsp)
+    rb: SnapResult = st.create(a, "req-1", VI, "text/plain", langs, bad_spans, "default", 0)
+    k.eq("span off code point rejected", rb.err.text(), "INVALID_INPUT/span.not_codepoint")
+    r1: SnapResult = st.create(a, "req-1", VI, "text/plain", langs, spans, "default", 100)
+    k.eq("create ok", r1.err.text(), "ok")
+    s1: ContextSnapshot = r1.snap
+    k.eq("schema", s1.head.schema, SNAPSHOT_SCHEMA)
+    k.eqi("revision 1", s1.head.revision, 1)
+    k.eq("tenant_scope", s1.head.tenant_scope, "tenant-a")
+    k.check("mixed_language vi+en", s1.head.mixed_language)
+    k.eqi("original byte_len", s1.original_ref.byte_len, 20)
+    k.eq("original verification", s1.original_ref.verification, VERIFIED)
+    k.eq("original scope", s1.original_ref.scope, "tenant-a")
+    k.eqi("digest is 64 hex", len(s1.head.snapshot_digest), 64)
+    vr: WireError = verify_snapshot(s1)
+    k.eq("digest verifies", vr.text(), "ok")
+    dup: SnapResult = st.create(a, "req-1", VI, "text/plain", langs, spans, "default", 100)
+    k.eq("second create of same lineage refused", dup.err.text(), "INVALID_INPUT/context.exists")
+    # a change is a new snapshot
+    r2: SnapResult = st.append_evidence(a, s1.head.snapshot_id, "turn 2 text", "text/plain", 200)
+    k.eq("append ok", r2.err.text(), "ok")
+    s2: ContextSnapshot = r2.snap
+    k.eqi("revision 2", s2.head.revision, 2)
+    k.check("new snapshot id", s2.head.snapshot_id != s1.head.snapshot_id)
+    k.check("new digest", s2.head.snapshot_digest != s1.head.snapshot_digest)
+    k.eq("original Ref copied (same ref_id)", s2.original_ref.ref_id, s1.original_ref.ref_id)
+    k.eqi("one evidence ref", len(s2.evidence_refs), 1)
+    k.eqi("evidence ref revision", s2.evidence_refs[0].revision, 2)
+    again: SnapResult = st.get(a, s1.head.snapshot_id)
+    k.eq("old revision still readable", again.err.text(), "ok")
+    k.eq("old revision unchanged", again.snap.head.snapshot_digest, s1.head.snapshot_digest)
+    k.eqi("old revision has no evidence", len(again.snap.evidence_refs), 0)
+    # deriving from a non-head revision is refused
+    st1: SnapResult = st.append_evidence(a, s1.head.snapshot_id, "fork", "text/plain", 300)
+    k.eq("derive from stale revision refused", st1.err.text(), "INVALID_INPUT/context.stale_revision")
+    hd: SnapResult = st.head(a, "req-1")
+    k.eq("head is revision 2", hd.snap.head.snapshot_id, s2.head.snapshot_id)
+    # caller copies cannot change the store
+    s2.head.policy_tag = "tampered"
+    s2.evidence_refs[0].byte_len = 999
+    vt: WireError = verify_snapshot(s2)
+    k.eq("tampered copy fails digest", vt.text(), "DIGEST_FAILED/context.snapshot")
+    fresh: SnapResult = st.get(a, s2.head.snapshot_id)
+    k.eq("store copy untouched: policy_tag", fresh.snap.head.policy_tag, "default")
+    k.eqi("store copy untouched: byte_len", fresh.snap.evidence_refs[0].byte_len, 11)
+    # digest excludes label scores (wire.md 4 / Q8) but not labels
+    g: SnapResult = st.get(a, s1.head.snapshot_id)
+    g.snap.spans[0].labels[0].score = 0.1
+    d1: DigestResult = snapshot_digest(g.snap)
+    k.eq("score change keeps digest", d1.hex, s1.head.snapshot_digest)
+    g.snap.spans[0].labels[0].label = "other"
+    d2: DigestResult = snapshot_digest(g.snap)
+    k.check("label change changes digest", d2.hex != s1.head.snapshot_digest)
+    # JSON round trip (the CONTEXT_REPLY form)
+    o: JVal = snapshot_to_json(fresh.snap, True, True)
+    jb: JBytes = encode_bytes(o)
+    k.eq("encode", jb.err.text(), "ok")
+    jr: JResult = decode_object(jb.data)
+    back: SnapResult = snapshot_from_json(jr.val)
+    k.eq("decode", back.err.text(), "ok")
+    vb: WireError = verify_snapshot(back.snap)
+    k.eq("decoded digest verifies", vb.text(), "ok")
+    k.eq("decoded evidence ref id", back.snap.evidence_refs[0].ref_id, fresh.snap.evidence_refs[0].ref_id)
+    k.check("score survives round trip", back.snap.spans[0].labels[0].score == 0.9)
+    bad: JVal = snapshot_to_json(fresh.snap, True, True)
+    sch: JVal = jv_str("tann.context.snapshot/2")
+    jv_set(bad, "schema", sch)
+    bres: SnapResult = snapshot_from_json(bad)
+    k.eq("unknown schema major", bres.err.text(), "UNSUPPORTED/schema.unknown")
+    miss: JVal = snapshot_to_json(fresh.snap, False, True)
+    mres: SnapResult = snapshot_from_json(miss)
+    k.eq("missing snapshot_digest", mres.err.text(), "MALFORMED/field.missing")
+    dep: SnapResult = st.add_dependency(a, s2.head.snapshot_id, "result-7", 400)
+    k.eq("add dependency", dep.err.text(), "ok")
+    k.eqi("dependency revision 3", dep.snap.head.revision, 3)
+    k.eq("dependency id", dep.snap.dependency_result_ids[0], "result-7")
+
+
+# 2 ------------------------------------------------------------ scoped refs ---
+def test_scoped(k: Kit) -> None:
+    st: ContextStore = ContextStore("ctx-origin-1", 0)
+    a: Caller = rw("tenant-a")
+    r: SnapResult = mk(st, a, "req-1", VI, 0)
+    r = st.append_evidence(a, r.snap.head.snapshot_id, "evidence one", "text/plain", 1)
+    r = st.append_evidence(a, r.snap.head.snapshot_id, "evidence two!", "text/plain", 2)
+    r = st.append_evidence(a, r.snap.head.snapshot_id, "evidence three", "text/plain", 3)
+    s: ContextSnapshot = r.snap
+    k.eqi("3 evidence refs", len(s.evidence_refs), 3)
+    big: Budget = Budget(4096, 4096, BUDGET_REJECT)
+    q: ContextQuery = ContextQuery(s.head.snapshot_id, s.head.revision, big)
+    q.ref_ids.append(s.evidence_refs[1].ref_id)
+    rep: ContextReply = st.retrieve(a, q)
+    k.eq("scoped retrieve ok", rep.err.text(), "ok")
+    k.eqi("only the requested ref", len(rep.excerpts), 1)
+    k.eq("requested ref text", rep.excerpts[0].text, "evidence two!")
+    k.eqi("bytes_used = that ref only", rep.bytes_used, 13)
+    k.check("not truncated", not rep.truncated)
+    # default order: original, then newest evidence first
+    q2: ContextQuery = ContextQuery(s.head.snapshot_id, -1, big)
+    rep2: ContextReply = st.retrieve(a, q2)
+    k.eqi("default selection size", len(rep2.excerpts), 4)
+    k.eq("default[0] original", rep2.excerpts[0].text, VI)
+    k.eq("default[1] newest evidence", rep2.excerpts[1].text, "evidence three")
+    # a ref outside this snapshot (other lineage, same tenant) is refused
+    other: SnapResult = mk(st, a, "req-2", "other request", 4)
+    q3: ContextQuery = ContextQuery(s.head.snapshot_id, -1, big)
+    q3.ref_ids.append(other.snap.original_ref.ref_id)
+    rep3: ContextReply = st.retrieve(a, q3)
+    k.eq("ref of another snapshot refused", rep3.err.text(), "PERMISSION/context.ref_scope")
+    k.eqi("no excerpts on refusal", len(rep3.excerpts), 0)
+    # an older revision does not see later refs
+    q4: ContextQuery = ContextQuery(s.head.snapshot_id, 2, big)
+    rep4: ContextReply = st.retrieve(a, q4)
+    k.eq("revision mismatch", rep4.err.text(), "INVALID_INPUT/context.stale_revision")
+    # paging one ref with read_ref
+    ev3: str = s.evidence_refs[2].ref_id
+    pb: Budget = Budget(6, 100, BUDGET_TRUNCATE)
+    p1: ContextReply = st.read_ref(a, s.head.snapshot_id, ev3, 0, pb)
+    k.eq("page 1", p1.excerpts[0].text, "eviden")
+    k.check("page 1 truncated", p1.truncated)
+    k.eqi("page 1 total_len", p1.excerpts[0].total_len, 14)
+    p2: ContextReply = st.read_ref(a, s.head.snapshot_id, ev3, 6, pb)
+    k.eq("page 2", p2.excerpts[0].text, "ce thr")
+    p3: ContextReply = st.read_ref(a, s.head.snapshot_id, ev3, 12, pb)
+    k.eq("page 3 (last)", p3.excerpts[0].text, "ee")
+    k.check("page 3 not truncated", not p3.truncated)
+    orig: str = s.original_ref.ref_id
+    p4: ContextReply = st.read_ref(a, s.head.snapshot_id, orig, 7, pb)
+    k.eq("offset inside a code point", p4.err.text(), "INVALID_INPUT/span.not_codepoint")
+    # a caller without the Ref's required_permission
+    w: Caller = Caller("tenant-a")
+    w.grant(PERM_WRITE)
+    rep5: ContextReply = st.retrieve(w, q2)
+    k.eq("missing context.read", rep5.err.text(), "PERMISSION/context.permission")
+
+
+# 3 ----------------------------------------------------------------- budgets ---
+def test_budget(k: Kit) -> None:
+    st: ContextStore = ContextStore("ctx-origin-1", 0)
+    a: Caller = rw("tenant-a")
+    r: SnapResult = mk(st, a, "req-1", VI, 0)
+    sid: str = r.snap.head.snapshot_id
+    oid: str = r.snap.original_ref.ref_id
+    rj: Budget = Budget(5, 1000, BUDGET_REJECT)
+    q: ContextQuery = ContextQuery(sid, -1, rj)
+    q.ref_ids.append(oid)
+    rep: ContextReply = st.retrieve(a, q)
+    k.eq("REJECT over budget", rep.err.text(), "OVERFLOW/context.budget")
+    k.eqi("REJECT returns nothing", len(rep.excerpts), 0)
+    k.eqi("REJECT reports bytes_needed", rep.bytes_needed, 20)
+    tb: Budget = Budget(13, 1000, BUDGET_TRUNCATE)
+    q2: ContextQuery = ContextQuery(sid, -1, tb)
+    q2.ref_ids.append(oid)
+    rep2: ContextReply = st.retrieve(a, q2)
+    k.eq("TRUNCATE ok", rep2.err.text(), "ok")
+    k.check("TRUNCATE flags truncated", rep2.truncated and rep2.excerpts[0].truncated)
+    k.eq("cut back to code point (13 is inside e-circumflex-dot)", rep2.excerpts[0].text, "Xin chào Vi")
+    k.eqi("bytes_used <= budget", rep2.bytes_used, 12)
+    k.check("excerpt is valid UTF-8", utf8_ok(rep2.excerpts[0].text))
+    tk: Budget = Budget(1000, 2, BUDGET_TRUNCATE)
+    q3: ContextQuery = ContextQuery(sid, -1, tk)
+    q3.ref_ids.append(oid)
+    rep3: ContextReply = st.retrieve(a, q3)
+    k.eq("token budget 2 -> 8 bytes", rep3.excerpts[0].text, "Xin chà")
+    k.eqi("tokens_used", rep3.tokens_used, 2)
+    tkr: Budget = Budget(1000, 2, BUDGET_REJECT)
+    q3b: ContextQuery = ContextQuery(sid, -1, tkr)
+    rep3b: ContextReply = st.retrieve(a, q3b)
+    k.eq("token budget REJECT", rep3b.err.text(), "OVERFLOW/context.budget")
+    # the store's own reply cap bounds even a huge requested budget
+    small: ContextStore = ContextStore("ctx-origin-1", 16)
+    sr: SnapResult = mk(small, a, "req-1", VI, 0)
+    huge: Budget = Budget(1000000000, 1000000000, BUDGET_TRUNCATE)
+    q4: ContextQuery = ContextQuery(sr.snap.head.snapshot_id, -1, huge)
+    rep4: ContextReply = small.retrieve(a, q4)
+    k.eqi("store cap 16 bytes", rep4.bytes_used, 16)
+    k.eq("store cap text", rep4.excerpts[0].text, "Xin chào Việt")
+    k.check("store cap truncated", rep4.truncated)
+    z: Budget = Budget(0, 10, BUDGET_TRUNCATE)
+    q5: ContextQuery = ContextQuery(sid, -1, z)
+    rep5: ContextReply = st.retrieve(a, q5)
+    k.eq("zero budget invalid", rep5.err.text(), "INVALID_INPUT/context.budget_invalid")
+    pz: Budget = Budget(10, 10, 7)
+    q6: ContextQuery = ContextQuery(sid, -1, pz)
+    rep6: ContextReply = st.retrieve(a, q6)
+    k.eq("unknown policy invalid", rep6.err.text(), "INVALID_INPUT/context.budget_policy")
+    # several refs: whole ones while they fit, then one cut, rest dropped
+    r = st.append_evidence(a, sid, "0123456789", "text/plain", 1)
+    r = st.append_evidence(a, r.snap.head.snapshot_id, "abcdefghij", "text/plain", 2)
+    mb: Budget = Budget(25, 1000, BUDGET_TRUNCATE)
+    q7: ContextQuery = ContextQuery(r.snap.head.snapshot_id, -1, mb)
+    rep7: ContextReply = st.retrieve(a, q7)
+    k.eqi("multi: excerpts", len(rep7.excerpts), 2)
+    k.eq("multi: second cut", rep7.excerpts[1].text, "abcde")
+    k.eqi("multi: bytes_used == budget", rep7.bytes_used, 25)
+    k.eqi("multi: bytes_needed", rep7.bytes_needed, 40)
+    k.eqi("estimate_tokens(5)", estimate_tokens(5), 2)
+
+
+# 4 -------------------------------------------------------------- compaction ---
+def test_compaction(k: Kit) -> None:
+    st: ContextStore = ContextStore("ctx-origin-1", 0)
+    a: Caller = rw("tenant-a")
+    r: SnapResult = mk(st, a, "req-1", VI, 0)
+    i: int = 1
+    while i <= 5:
+        t: str = "turn " + str(i) + " lorem ipsum dolor sit amet consectetur"
+        r = st.append_evidence(a, r.snap.head.snapshot_id, t, "text/plain", i)
+        i += 1
+    base: ContextSnapshot = r.snap
+    k.eqi("base revision", base.head.revision, 6)
+    before: int = snapshot_ref_bytes(base)
+    c: SnapResult = st.compact(a, base.head.snapshot_id, 1, 6, 10)
+    k.eq("compact ok", c.err.text(), "ok")
+    cs: ContextSnapshot = c.snap
+    k.eqi("compacted revision", cs.head.revision, 7)
+    k.eqi("kept newest evidence only", len(cs.evidence_refs), 1)
+    k.eq("kept ref is the newest", cs.evidence_refs[0].ref_id, base.evidence_refs[4].ref_id)
+    k.eqi("one summary ref", len(cs.summary_refs), 1)
+    after: int = snapshot_ref_bytes(cs)
+    k.check("compacted snapshot references fewer bytes (" + str(before) + " -> " + str(after) + ")", after < before)
+    want: str = "[compacted r6: 4 refs]\n"
+    j: int = 0
+    while j < 4:
+        want = want + base.evidence_refs[j].ref_id + ": turn " + str(j + 1) + "\n"
+        j += 1
+    b: Budget = Budget(4096, 4096, BUDGET_REJECT)
+    q: ContextQuery = ContextQuery(cs.head.snapshot_id, -1, b)
+    q.ref_ids.append(cs.summary_refs[0].ref_id)
+    rep: ContextReply = st.retrieve(a, q)
+    k.eq("deterministic placeholder summary", rep.excerpts[0].text, want)
+    old: SnapResult = st.get(a, base.head.snapshot_id)
+    k.eq("base snapshot unchanged", old.snap.head.snapshot_digest, base.head.snapshot_digest)
+    k.eqi("base still has 5 evidence refs", len(old.snap.evidence_refs), 5)
+    none: SnapResult = st.compact(a, cs.head.snapshot_id, 1, 6, 11)
+    k.eq("nothing left to compact", none.err.text(), "INVALID_INPUT/context.nothing_to_compact")
+    stale: SnapResult = st.compact(a, base.head.snapshot_id, 1, 6, 11)
+    k.eq("compact of non-head refused", stale.err.text(), "INVALID_INPUT/context.stale_revision")
+    # summary cut is code-point safe
+    r2: SnapResult = mk(st, a, "req-vi", "x", 0)
+    r2 = st.append_evidence(a, r2.snap.head.snapshot_id, VI, "text/plain", 1)
+    r2 = st.append_evidence(a, r2.snap.head.snapshot_id, "last", "text/plain", 2)
+    c2: SnapResult = st.compact(a, r2.snap.head.snapshot_id, 1, 13, 3)
+    q2: ContextQuery = ContextQuery(c2.snap.head.snapshot_id, -1, b)
+    q2.ref_ids.append(c2.snap.summary_refs[0].ref_id)
+    rep2: ContextReply = st.retrieve(a, q2)
+    w2: str = "[compacted r3: 1 refs]\n" + r2.snap.evidence_refs[0].ref_id + ": Xin chào Vi\n"
+    k.eq("summary cut on code point", rep2.excerpts[0].text, w2)
+
+
+# 5 --------------------------------------------------------------- retention ---
+def test_retention(k: Kit) -> None:
+    st: ContextStore = ContextStore("ctx-origin-1", 0)
+    a: Caller = rw("tenant-a")
+    r1: SnapResult = mk(st, a, "req-1", VI, 0)
+    id1: str = r1.snap.head.snapshot_id
+    r2: SnapResult = st.append_evidence(a, id1, "e1", "text/plain", 10)
+    id2: str = r2.snap.head.snapshot_id
+    r3: SnapResult = st.append_evidence(a, id2, "e2", "text/plain", 20)
+    id3: str = r3.snap.head.snapshot_id
+    r4: SnapResult = st.append_evidence(a, id3, "e3", "text/plain", 30)
+    id4: str = r4.snap.head.snapshot_id
+    pe: WireError = st.pin(a, id1)
+    k.eq("pin r1", pe.text(), "ok")
+    keep2: RetentionPolicy = RetentionPolicy(-1, 2)
+    rep: SweepReport = st.sweep(40, keep2)
+    k.eqi("one snapshot deleted", len(rep.deleted_snapshots), 1)
+    k.eq("unpinned old r2 deleted", rep.deleted_snapshots[0], id2)
+    k.eqi("pinned r1 kept", rep.kept_pinned, 1)
+    g1: SnapResult = st.get(a, id1)
+    k.eq("pinned r1 still readable", g1.err.text(), "ok")
+    g2: SnapResult = st.get(a, id2)
+    k.eq("deleted r2 gone", g2.err.text(), "INVALID_INPUT/context.unknown_snapshot")
+    k.eqi("no blob freed (refs copied forward)", rep.deleted_blobs, 0)
+    k.eqi("3 snapshots left", st.snapshot_count(), 3)
+    ue: WireError = st.unpin(a, id1)
+    k.eq("unpin r1", ue.text(), "ok")
+    ue2: WireError = st.unpin(a, id1)
+    k.eq("unpin below zero", ue2.text(), "INVALID_INPUT/context.not_pinned")
+    rep2: SweepReport = st.sweep(41, keep2)
+    k.eqi("r1 deleted once unpinned", len(rep2.deleted_snapshots), 1)
+    k.eq("r1 id", rep2.deleted_snapshots[0], id1)
+    # compaction + sweep frees the folded payloads
+    c: SnapResult = st.compact(a, id4, 1, 4, 50)
+    k.eq("compact head", c.err.text(), "ok")
+    blobs_before: int = st.blob_count()
+    keep1: RetentionPolicy = RetentionPolicy(-1, 1)
+    rep3: SweepReport = st.sweep(60, keep1)
+    k.eqi("r3, r4 deleted", len(rep3.deleted_snapshots), 2)
+    k.eqi("e1, e2 payloads freed", rep3.deleted_blobs, 2)
+    k.eqi("blob count", st.blob_count(), blobs_before - 2)
+    hd: SnapResult = st.head(a, "req-1")
+    k.eq("head survives", hd.snap.head.snapshot_id, c.snap.head.snapshot_id)
+    b: Budget = Budget(4096, 4096, BUDGET_REJECT)
+    q: ContextQuery = ContextQuery(c.snap.head.snapshot_id, -1, b)
+    rq: ContextReply = st.retrieve(a, q)
+    k.eq("head still fully retrievable", rq.err.text(), "ok")
+    # age window: the head is never deleted, a pinned old snapshot survives too
+    st2: ContextStore = ContextStore("ctx-origin-1", 0)
+    x1: SnapResult = mk(st2, a, "req-x", "x", 0)
+    x2: SnapResult = st2.append_evidence(a, x1.snap.head.snapshot_id, "y", "text/plain", 1)
+    x3: SnapResult = st2.append_evidence(a, x2.snap.head.snapshot_id, "z", "text/plain", 2)
+    pe2: WireError = st2.pin(a, x2.snap.head.snapshot_id)
+    k.eq("pin x2", pe2.text(), "ok")
+    age: RetentionPolicy = RetentionPolicy(5, 100)
+    rep4: SweepReport = st2.sweep(1000000, age)
+    k.eqi("age: only unpinned non-head deleted", len(rep4.deleted_snapshots), 1)
+    k.eq("age: x1 deleted", rep4.deleted_snapshots[0], x1.snap.head.snapshot_id)
+    k.check("age: pinned x2 kept", st2.is_pinned(x2.snap.head.snapshot_id))
+    hx: SnapResult = st2.head(a, "req-x")
+    k.eq("age: old head kept", hx.snap.head.snapshot_id, x3.snap.head.snapshot_id)
+
+
+# 6 --------------------------------------------------------- tenant isolation ---
+def test_tenants(k: Kit) -> None:
+    st: ContextStore = ContextStore("ctx-origin-1", 0)
+    a: Caller = rw("tenant-a")
+    bb: Caller = rw("tenant-b")
+    ra: SnapResult = mk(st, a, "req-1", VI, 0)
+    sid: str = ra.snap.head.snapshot_id
+    oid: str = ra.snap.original_ref.ref_id
+    g: SnapResult = st.get(bb, sid)
+    k.eq("B get A", g.err.text(), "PERMISSION/context.scope")
+    bud: Budget = Budget(4096, 4096, BUDGET_TRUNCATE)
+    q: ContextQuery = ContextQuery(sid, -1, bud)
+    rq: ContextReply = st.retrieve(bb, q)
+    k.eq("B retrieve A", rq.err.text(), "PERMISSION/context.scope")
+    k.eqi("B gets no excerpts", len(rq.excerpts), 0)
+    rr: ContextReply = st.read_ref(bb, sid, oid, 0, bud)
+    k.eq("B read_ref A", rr.err.text(), "PERMISSION/context.scope")
+    ap: SnapResult = st.append_evidence(bb, sid, "inject", "text/plain", 1)
+    k.eq("B append to A", ap.err.text(), "PERMISSION/context.scope")
+    cp: SnapResult = st.compact(bb, sid, 0, 4, 1)
+    k.eq("B compact A", cp.err.text(), "PERMISSION/context.scope")
+    pn: WireError = st.pin(bb, sid)
+    k.eq("B pin A", pn.text(), "PERMISSION/context.scope")
+    hb: SnapResult = st.head(bb, "req-1")
+    k.eq("B has no lineage req-1", hb.err.text(), "INVALID_INPUT/context.unknown_snapshot")
+    nb: Caller = rw("")
+    ng: SnapResult = st.get(nb, sid)
+    k.eq("caller without tenant", ng.err.text(), "PERMISSION/context.no_tenant")
+    # same request id and same bytes in B: independent lineage, no shared blob
+    blobs0: int = st.blob_count()
+    rb: SnapResult = mk(st, bb, "req-1", VI, 2)
+    k.eq("B creates its own req-1", rb.err.text(), "ok")
+    k.eq("B snapshot scope", rb.snap.head.tenant_scope, "tenant-b")
+    k.eq("B ref scope", rb.snap.original_ref.scope, "tenant-b")
+    k.eqi("no cross-tenant blob dedupe", st.blob_count(), blobs0 + 1)
+    ra2: SnapResult = mk(st, a, "req-2", VI, 3)
+    k.eq("A second request", ra2.err.text(), "ok")
+    k.eqi("same-tenant dedupe", st.blob_count(), blobs0 + 1)
+    # B cannot use A's ref id inside B's own snapshot
+    qb: ContextQuery = ContextQuery(rb.snap.head.snapshot_id, -1, bud)
+    qb.ref_ids.append(oid)
+    rqb: ContextReply = st.retrieve(bb, qb)
+    k.eq("A ref id via B snapshot", rqb.err.text(), "PERMISSION/context.ref_scope")
+    own: ContextQuery = ContextQuery(rb.snap.head.snapshot_id, -1, bud)
+    ro: ContextReply = st.retrieve(bb, own)
+    k.eq("B reads its own", ro.excerpts[0].text, VI)
+
+
+# 0 ------------------------------------------------- hash (leak-free sha256) ---
+def test_hash(k: Kit) -> None:
+    e: list[u8] = []
+    k.eq("sha256('')", sha256_hex_bytes(e), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    abc: list[u8] = str_bytes("abc")
+    k.eq("sha256('abc')", sha256_hex_bytes(abc), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    for n in [1, 55, 56, 63, 64, 65, 119, 120, 128, 1000]:
+        d: list[u8] = []
+        ints: list[int] = []
+        i: int = 0
+        while i < n:
+            d.append(u8((i * 7 + 3) % 256))
+            ints.append((i * 7 + 3) % 256)
+            i += 1
+        k.eq("matches sha2.sha256_hex len " + str(n), sha256_hex_bytes(d), sha256_hex(ints))
+    s: ContextSnapshot = ContextSnapshot()
+    s.head.snapshot_id = "snap-1"
+    o: JVal = snapshot_to_json(s, False, False)
+    w: DigestResult = canonical_digest(o)
+    m: DigestResult = snapshot_digest(s)
+    k.eq("snapshot_digest == tigr_wire canonical_digest", m.hex, w.hex)
+
+
+def main() -> int:
+    k: Kit = Kit()
+    print("-- hash")
+    test_hash(k)
+    print("-- versioning")
+    test_versioning(k)
+    print("-- scoped refs")
+    test_scoped(k)
+    print("-- budget")
+    test_budget(k)
+    print("-- compaction")
+    test_compaction(k)
+    print("-- retention")
+    test_retention(k)
+    print("-- tenants")
+    test_tenants(k)
+    return k.done("test_context")
+
+
+sys.exit(main())

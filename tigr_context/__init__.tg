@@ -1,0 +1,8 @@
+# tigr_context - TANN v1 context service (TigrAI R02): versioned immutable ContextSnapshot
+# and Ref (contracts/v1/wire.md section 4), scoped bounded retrieval (CONTEXT_GET /
+# CONTEXT_REPLY content), token/byte budgets, placeholder compaction, retention with pins,
+# and tenant isolation. In-memory, single-process reference store; see store.tg.
+# Depends on tigr_wire (JSON, canonical digest, Error) and tigr_sha256 (`sha2`).
+from tigr_context.hash import sha256_hex_bytes, canonical_sha256
+from tigr_context.snapshot import SNAPSHOT_SCHEMA, VERIFIED, UNVERIFIED, FAILED, Ref, Label, Span, SnapHead, ContextSnapshot, SnapResult, Chk, byte_len, ref_to_json, ref_from_json, snapshot_to_json, snapshot_from_json, snapshot_digest, verify_snapshot
+from tigr_context.store import PERM_READ, PERM_WRITE, BUDGET_TRUNCATE, BUDGET_REJECT, DEFAULT_MAX_REPLY_BYTES, MAX_QUERY_REFS, estimate_tokens, on_boundary, cut_back, snapshot_ref_bytes, Caller, Budget, Excerpt, ContextReply, ContextQuery, RetentionPolicy, SweepReport, ContextStore

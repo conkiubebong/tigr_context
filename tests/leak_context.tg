@@ -1,0 +1,67 @@
+# Leak gate (P02 method): N rounds of create -> append x3 -> retrieve -> read_ref -> compact
+# -> cross-tenant refusal -> sweep, each on a fresh store. Build with --mem-stats and compare
+# `live` for two values of N; a per-round leak makes live grow with N.
+#   daomai build --path . --path tests --path E:\github\tigr_wire --path E:\github\tigr_sha256 tests/leak_context.tg -o work/bin/leak_context.exe --mem-stats
+#   work/bin/leak_context.exe 10 ; work/bin/leak_context.exe 200
+import sys
+from tigr_wire.errors import WireError
+from tigr_context.snapshot import Span, SnapResult
+from tigr_context.store import PERM_READ, PERM_WRITE, BUDGET_TRUNCATE, Caller, Budget, ContextReply, ContextQuery, RetentionPolicy, SweepReport, ContextStore
+
+
+def once() -> int:
+    st: ContextStore = ContextStore("ctx-origin-1", 0)
+    a: Caller = Caller("tenant-a")
+    a.grant(PERM_READ)
+    a.grant(PERM_WRITE)
+    b: Caller = Caller("tenant-b")
+    b.grant(PERM_READ)
+    langs: list[str] = []
+    langs.append("vi")
+    spans: list[Span] = []
+    r: SnapResult = st.create(a, "req-1", "Xin chào Việt Nam", "text/plain", langs, spans, "default", 0)
+    if not r.err.ok():
+        return 1
+    r = st.append_evidence(a, r.snap.head.snapshot_id, "one", "text/plain", 1)
+    r = st.append_evidence(a, r.snap.head.snapshot_id, "two two", "text/plain", 2)
+    r = st.append_evidence(a, r.snap.head.snapshot_id, "three three three", "text/plain", 3)
+    sid: str = r.snap.head.snapshot_id
+    bud: Budget = Budget(24, 100, BUDGET_TRUNCATE)
+    q: ContextQuery = ContextQuery(sid, -1, bud)
+    rep: ContextReply = st.retrieve(a, q)
+    if not rep.truncated:
+        return 2
+    oid: str = r.snap.original_ref.ref_id
+    rr: ContextReply = st.read_ref(a, sid, oid, 0, bud)
+    if not rr.err.ok():
+        return 3
+    c: SnapResult = st.compact(a, sid, 1, 4, 4)
+    if not c.err.ok():
+        return 4
+    x: ContextReply = st.retrieve(b, q)
+    if x.err.ok():
+        return 5
+    pol: RetentionPolicy = RetentionPolicy(-1, 1)
+    sw: SweepReport = st.sweep(10, pol)
+    if len(sw.deleted_snapshots) != 4:
+        return 6
+    return 0
+
+
+def main() -> int:
+    n: int = 10
+    args: list[str] = sys.argv
+    if len(args) > 1:
+        n = int(args[1])
+    i: int = 0
+    while i < n:
+        rc: int = once()
+        if rc != 0:
+            print("leak_context: round failed rc=" + str(rc))
+            return rc
+        i += 1
+    print("leak_context: " + str(n) + " rounds ok")
+    return 0
+
+
+sys.exit(main())

@@ -1,0 +1,34 @@
+# Minimal test helpers: count passes and failures, print each failure.
+
+
+class Kit:
+    """Pass/fail counters for one test program."""
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def check(self, name: str, ok: bool) -> None:
+        if ok:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+    def eq(self, name: str, got: str, want: str) -> None:
+        if got == want:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name + ": got [" + got + "] want [" + want + "]")
+
+    def eqi(self, name: str, got: int, want: int) -> None:
+        self.eq(name, str(got), str(want))
+
+    def done(self, title: str) -> int:
+        print(title + ": " + str(self.passed) + " passed, " + str(self.failed) + " failed")
+        if self.failed == 0:
+            return 0
+        return 1

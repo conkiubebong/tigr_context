@@ -1,0 +1,24 @@
+{
+  "name": "tigr_context",
+  "description": "TANN v1 context service: versioned immutable ContextSnapshot and Ref, scoped budgeted retrieval, placeholder compaction, retention with pins, tenant isolation.",
+  "summary": "In-memory reference ContextStore for TigrAI: wire.md section 4 snapshot/ref shapes with canonical digest, CONTEXT_REPLY-style bounded excerpts (truncate or reject), compaction placeholder, pin-aware retention sweep and per-tenant scoping.",
+  "domain": "ai",
+  "use_when": "Use it to hold per-request session context for TigrAI/TigrClusterAI and hand tasks only the Refs and bounded excerpts they are allowed to see.",
+  "keywords": [
+    "context",
+    "snapshot",
+    "ref",
+    "budget",
+    "retention",
+    "tenant",
+    "tann"
+  ],
+  "latest": "v0.1.0",
+  "versions": {},
+  "imports": [
+    "tigr_context"
+  ],
+  "verified_targets": [
+    "windows-x64"
+  ]
+}

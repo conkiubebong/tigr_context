@@ -1,0 +1,68 @@
+# tigr_context.hash - one-shot SHA-256 over list[u8], built on tigr_sha256's block function
+# (sha2._core256.sha256_blocks / sha256_iv) with the padding done here.
+#
+# Why not sha2.sha256_hex: on windows-x64 native (--mem-stats) every sha2.Hasher leaks
+# 10 blocks (a 12-field class with list fields: FOLLOWUP gap #2, seen here WITHOUT --strict),
+# and Hasher.digest() makes a second one, so sha256_hex leaks 20 blocks per call
+# (repro: work/probes/leak_sha.tg). This path allocates no Hasher. The length field is
+# written with // and % (no shifts in this file, FOLLOWUP gap #5).
+from sha2._core256 import sha256_blocks, sha256_iv
+from tigr_wire.json import JVal, JBytes, canonical_bytes
+from tigr_wire.digest import DigestResult
+
+_HEXD: str = "0123456789abcdef"
+
+
+def sha256_hex_bytes(data: list[u8]) -> str:
+    """Lowercase hex SHA-256 of `data`."""
+    msg: list[int] = []
+    for b in data:
+        msg.append(int(b))
+    n: int = len(data)
+    msg.append(128)
+    while len(msg) % 64 != 56:
+        msg.append(0)
+    bits: int = n * 8
+    tail: list[int] = []
+    k: int = 0
+    while k < 8:
+        tail.append(bits % 256)
+        bits = bits // 256
+        k += 1
+    k = 7
+    while k >= 0:
+        msg.append(tail[k])
+        k -= 1
+    h: list[int] = sha256_iv(1)
+    w: list[int] = []
+    i: int = 0
+    while i < 64:
+        w.append(0)
+        i += 1
+    nblocks: int = len(msg) // 64
+    sha256_blocks(h, w, msg, 0, nblocks)
+    parts: list[str] = []
+    for word in h:
+        v: int = word
+        digs: list[str] = []
+        j: int = 0
+        while j < 8:
+            digs.append(_HEXD[v % 16])
+            v = v // 16
+            j += 1
+        j = 7
+        while j >= 0:
+            parts.append(digs[j])
+            j -= 1
+    return "".join(parts)
+
+
+def canonical_sha256(v: JVal) -> DigestResult:
+    """sha256(canonical(v)) as lowercase hex (same value as tigr_wire.digest.canonical_digest)."""
+    r: DigestResult = DigestResult()
+    cb: JBytes = canonical_bytes(v)
+    if not cb.err.ok():
+        r.err = cb.err
+        return r
+    r.hex = sha256_hex_bytes(cb.data)
+    return r
